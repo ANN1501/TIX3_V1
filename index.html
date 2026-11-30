@@ -200,7 +200,8 @@ code{background:#f1f0ec;padding:1px 5px;border-radius:5px;font-size:12px}
       <span class="small muted" id="oCount"></span>
       <div class="grow"></div>
       <button class="btn" id="gaBtn">+ Đơn vé đứng</button>
-      <button class="btn" id="exportBtn">Xuất Excel</button>
+      <button class="btn adminOnly" id="seatExpBtn">Xuất danh sách ghế (CSV / Excel)</button>
+      <button class="btn adminOnly" id="exportBtn">Xuất Excel</button>
     </div>
     <div class="tblwrap"><table id="otbl"></table></div>
   </section>
@@ -1745,6 +1746,7 @@ function parseTier(txt){
 
 /* ---------- export ---------- */
 async function exportXlsx(){
+  if (!S.isAdmin){ toast('Chỉ Quản lý mới được xuất file'); return; }
   const seatRows = [['Mã ghế','Hạng vé','Hàng','Số','Trạng thái','Tên khách','SĐT','Mã đơn','Ghi chú','Người nhập','Thời gian']];
   await resolveNames([...S.seatDocs.values()].map(d=>d.by).concat([...S.orders.values()].map(o=>o.by)));
   for (const s of SEATS){ const d = S.seatDocs.get(s.code)||{};
@@ -1762,6 +1764,65 @@ async function exportXlsx(){
   const out = XLSX.write(wb, {bookType:'xlsx', type:'array'});
   const d = new Date(); const stamp = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}`;
   await saveFile(`BanVe_${V.leg}_${VENUE}_${stamp}.xlsx`, new Uint8Array(out));
+}
+/* ---------- xuất danh sách ghế (seatmap) ra CSV / Excel ---------- */
+const SEAT_COLS = ['Chặng','Mã ghế','Hạng vé','Khu','Hàng','Số ghế','Trạng thái','Tên khách','SĐT','Email','Mã đơn','Ghi chú'];
+function seatRowsCurrent(){
+  const rows = [];
+  for (const s of SEATS){ const d = S.seatDocs.get(s.code) || {}; const o = d.order ? S.orders.get(d.order) : null; const st = d.status || '';
+    const trang = s.nosell && !st ? 'Không bán (sau sân khấu)' : s.guest ? 'Hàng ghế bị khóa (VIP)' : st==='blocked' ? 'Khóa tay' : st ? ((STATUS[st]||{}).label || st) : 'Trống';
+    const w = wingOf(s); const rowKey = String(s.row||'').replace(/^[A-Z0-9]+-/,'');
+    rows.push({_t:s.tier, _w:w, _r:s.row, _n:s.n, v:[`Chặng ${V.leg}`, s.code, tierOf(s.tier).name, WING_LABEL[w] || (s.k==='g'?'TRÊN ĐỈNH GIÓ':''), rowKey, s.n, trang,
+      d.name || (o&&o.name) || '', d.phone || (o&&o.phone) || '', (o&&o.email) || '', d.order || '', d.note || ''] }); }
+  const tord = k => ({T12:0, RED:1, GIO:2}[k] ?? 9), word = w => ({L:0, R:1}[w] ?? 2);
+  rows.sort((a,b)=> tord(a._t)-tord(b._t) || word(a._w)-word(b._w) || String(a._r).localeCompare(String(b._r)) || a._n-b._n);
+  return rows.map(r=>r.v);
+}
+async function seatRowsOther(leg){
+  const keep = {LEG, cfg:S.cfg, seatDocs:S.seatDocs, orders:S.orders};
+  const ov = VENUES[leg].key; const rows = [];
+  try {
+    const [c, sq, oq] = await Promise.all([ S.db.doc(`cfg/${ov}`).get(), S.db.collection(`v/${ov}/seats`).get(), S.db.collection(`v/${ov}/orders`).get() ]);
+    S.cfg = c.exists ? c.data() : null;
+    S.seatDocs = new Map(sq.docs.map(d=>[d.id, d.data()])); S.orders = new Map(oq.docs.map(d=>[d.id, d.data()]));
+    loadVenue(leg); rows.push(...seatRowsCurrent());
+  } finally { S.cfg = keep.cfg; S.seatDocs = keep.seatDocs; S.orders = keep.orders; loadVenue(keep.LEG); }
+  return rows;
+}
+function seatExportDialog(){
+  if (!S.isAdmin){ toast('Chỉ Quản lý mới được xuất file'); return; }
+  const other = Object.keys(VENUES).find(k=>k!==LEG);
+  $('modalCard').innerHTML = `<h2>Xuất danh sách ghế</h2><p class="small muted">Mỗi ghế 1 dòng: chặng, mã ghế, hạng vé, khu, hàng, số, trạng thái (Trống / Đã bán / Hàng ghế bị khóa / Khóa tay…), tên khách, SĐT, mã đơn. Lấy đúng dữ liệu đang có trên web lúc bấm.</p>
+    <div style="margin:12px 0"><label style="display:block;margin-bottom:6px"><input type="radio" name="sxScope" value="cur" checked> Chỉ Chặng ${esc(V.leg)}</label>
+    <label style="display:block"><input type="radio" name="sxScope" value="all"> Cả 2 chặng (${esc(VENUES.hcm.leg)} + ${esc(VENUES.hn.leg)})</label></div>
+    <div class="actions"><button class="btn pri" id="sxCsv">⬇ Tải CSV</button><button class="btn pri" id="sxXlsx">⬇ Tải Excel</button><button class="btn" id="sxNo">Đóng</button></div>`;
+  $('modal').classList.add('on');
+  $('sxNo').onclick = ()=> $('modal').classList.remove('on');
+  const run = async (fmt) => { const all = document.querySelector('input[name="sxScope"]:checked').value==='all';
+    ['sxCsv','sxXlsx'].forEach(id=>$(id).disabled=true);
+    try { await exportSeats(fmt, all ? ['hcm','hn'] : [LEG]); $('modal').classList.remove('on'); }
+    catch(e){ toast('Không xuất được: ' + (e.message||e), 5000); ['sxCsv','sxXlsx'].forEach(id=>$(id).disabled=false); } };
+  $('sxCsv').onclick = ()=>run('csv'); $('sxXlsx').onclick = ()=>run('xlsx');
+}
+async function exportSeats(fmt, legs){
+  if (!S.isAdmin) return;
+  const parts = {};
+  for (const lg of legs) parts[lg] = lg===LEG ? seatRowsCurrent() : await seatRowsOther(lg);
+  const d = new Date(); const stamp = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}`;
+  const tag = legs.length>1 ? 'HCM_HN' : VENUES[legs[0]].leg;
+  if (fmt==='csv'){
+    const q = v => { const t = String(v==null?'':v); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g,'""') + '"' : t; };
+    const lines = [SEAT_COLS, ...legs.flatMap(lg=>parts[lg])].map(r=>r.map(q).join(','));
+    const bytes = new TextEncoder().encode('﻿' + lines.join('\r\n'));
+    await saveFile(`DanhSachGhe_${tag}_${stamp}.csv`, bytes);
+  } else {
+    const wb = XLSX.utils.book_new();
+    for (const lg of legs){ const ws = XLSX.utils.aoa_to_sheet([SEAT_COLS, ...parts[lg]]);
+      ws['!cols'] = [10,16,18,14,7,8,24,24,13,26,16,20].map(w=>({wch:w})); ws['!autofilter'] = {ref: `A1:L${parts[lg].length+1}`};
+      XLSX.utils.book_append_sheet(wb, ws, `Chặng ${VENUES[lg].leg}`); }
+    await saveFile(`DanhSachGhe_${tag}_${stamp}.xlsx`, new Uint8Array(XLSX.write(wb, {bookType:'xlsx', type:'array'})));
+  }
+  toast(`Đã xuất ${legs.reduce((a,lg)=>a+parts[lg].length,0)} ghế`, 4000);
 }
 async function saveFile(filename, data){
   if (!S.dl){ toast('Trang này chưa được phép tải file xuống.'); return; }
@@ -2473,7 +2534,7 @@ async function boot(){
   $('ofTier').innerHTML = `<option value="">Mọi hạng vé</option>` + tiers().map(t=>`<option value="${esc(t.key)}">${esc(t.name)}</option>`).join('');
   document.querySelectorAll('#legSeg button').forEach(b => b.onclick = () => switchLeg(b.dataset.leg));
   showBrand();
-  $('gaBtn').onclick = gaDialog; $('exportBtn').onclick = exportXlsx;
+  $('gaBtn').onclick = gaDialog; $('exportBtn').onclick = exportXlsx; $('seatExpBtn').onclick = seatExportDialog;
   $('saveCfg').onclick = saveSettings; if ($('exportSa')) $('exportSa').onclick = exportToStandalone;
   $('modal').onclick = e => { if (e.target.id==='modal' && !$('modal').dataset.lock) $('modal').classList.remove('on'); };
   $('gsSync').onclick = () => gsSync(); $('mapSync').onclick = () => gsSync();
