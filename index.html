@@ -158,6 +158,7 @@ code{background:#f1f0ec;padding:1px 5px;border-radius:5px;font-size:12px}
           <button class="btn sm" id="zoomFit">Vừa khung</button>
           <button class="btn sm" id="zoomIn">+</button>
           <button class="btn sm" id="expandBtn">⤢ Mở rộng sơ đồ</button>
+          <button class="btn sm adminOnly" id="mapExpBtn">🖨 Xuất sơ đồ màu</button>
           <span class="muted small">Bấm ghế để chọn · Ctrl/⌘ + cuộn chuột để phóng to · kéo để rê</span>
         </div>
         <div class="mapwrap" id="mapwrap"><svg id="map"></svg></div>
@@ -1778,17 +1779,19 @@ function seatRowsCurrent(){
   rows.sort((a,b)=> tord(a._t)-tord(b._t) || word(a._w)-word(b._w) || String(a._r).localeCompare(String(b._r)) || a._n-b._n);
   return rows.map(r=>r.v);
 }
-async function seatRowsOther(leg){
+/** Chạy fn() trên dữ liệu của chặng khác (đọc 1 lần từ máy chủ) rồi trả lại chặng đang xem */
+async function withLeg(leg, fn){
+  if (leg===LEG) return fn();
   const keep = {LEG, cfg:S.cfg, seatDocs:S.seatDocs, orders:S.orders};
-  const ov = VENUES[leg].key; const rows = [];
+  const ov = VENUES[leg].key;
+  const [c, sq, oq] = await Promise.all([ S.db.doc(`cfg/${ov}`).get(), S.db.collection(`v/${ov}/seats`).get(), S.db.collection(`v/${ov}/orders`).get() ]);
   try {
-    const [c, sq, oq] = await Promise.all([ S.db.doc(`cfg/${ov}`).get(), S.db.collection(`v/${ov}/seats`).get(), S.db.collection(`v/${ov}/orders`).get() ]);
     S.cfg = c.exists ? c.data() : null;
     S.seatDocs = new Map(sq.docs.map(d=>[d.id, d.data()])); S.orders = new Map(oq.docs.map(d=>[d.id, d.data()]));
-    loadVenue(leg); rows.push(...seatRowsCurrent());
+    loadVenue(leg); return fn();
   } finally { S.cfg = keep.cfg; S.seatDocs = keep.seatDocs; S.orders = keep.orders; loadVenue(keep.LEG); }
-  return rows;
 }
+const seatRowsOther = leg => withLeg(leg, seatRowsCurrent);
 function seatExportDialog(){
   if (!S.isAdmin){ toast('Chỉ Quản lý mới được xuất file'); return; }
   const other = Object.keys(VENUES).find(k=>k!==LEG);
@@ -1823,6 +1826,121 @@ async function exportSeats(fmt, legs){
     await saveFile(`DanhSachGhe_${tag}_${stamp}.xlsx`, new Uint8Array(XLSX.write(wb, {bookType:'xlsx', type:'array'})));
   }
   toast(`Đã xuất ${legs.reduce((a,lg)=>a+parts[lg].length,0)} ghế`, 4000);
+}
+/* ---------- xuất SƠ ĐỒ MÀU: Excel (mỗi ghế 1 ô, đúng vị trí) + ảnh PNG ---------- */
+const MAP_LEGEND = () => [
+  [BASE.b.fill, BASE.b.text, 'Trống – ghế xanh'], [BASE.y.fill, BASE.y.text, 'Trống – ghế vàng'], [BASE.r.fill, BASE.r.text, 'Trống – ghế đỏ'], [BASE.g.fill, BASE.g.text, 'Trống – TRÊN ĐỈNH GIÓ'],
+  [GUEST.fill, GUEST.text, 'HÀNG GHẾ BỊ KHÓA'], [STATUS.sold.color, STATUS.sold.text, 'Đã bán'], [STATUS.held.color, STATUS.held.text, 'Giữ chỗ'], [STATUS.comp.color, STATUS.comp.text, 'Vé mời'], [STATUS.blocked.color, STATUS.blocked.text, 'Khóa tay']];
+function legSnapshot(){
+  const seats = SEATS.map(s => { const st = statusOf(s.code); const c = st ? STATUS[st] : null; const base = s.guest ? GUEST : BASE[s.k];
+    const d = S.seatDocs.get(s.code) || {}; const o = d.order ? S.orders.get(d.order) : null;
+    return {x:s.x, y:s.y, n:s.n, k:s.k, row:s.row, code:s.code, fill:c ? c.color : base.fill, text:c ? c.text : base.text, ns:!!s.nosell && !c,
+      label: st ? (st==='blocked' ? 'Khóa tay' : c.label) : s.guest ? 'Hàng ghế bị khóa' : s.nosell ? 'Không bán' : 'Trống', name:d.name || (o && o.name) || ''}; });
+  const st = computeStats(); let T = {total:0, sold:0, held:0, comp:0, blocked:0, free:0};
+  for (const t of tiers()) if (t.kind!=='ga') for (const k in T) T[k] += st[t.key][k]||0;
+  T.total += st._guest.total; T.blocked += st._guest.total;
+  const top = wingTopIs();
+  return {leg:V.leg, venue:V.venueName, W:V.W, H:V.H, floor:V.floor, stage:V.stage, zones:V.zones, foh:V.foh, deco:LAYOUT.deco, labelY:V.labelY, seats, T,
+    wingTop:`KHÁN ĐÀI TRÊN · THÁNG 12 – ${WING_LABEL[top].toUpperCase()}`, wingBot:`KHÁN ĐÀI DƯỚI · THÁNG 12 – ${WING_LABEL[top==='R'?'L':'R'].toUpperCase()}`};
+}
+const nowStamp = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}-${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}`; };
+const mapSummary = m => `Tổng ${fmt(m.T.total)} ghế · Đã bán ${fmt(m.T.sold)} · Khóa ${fmt(m.T.blocked)}${m.T.held?` · Giữ chỗ ${fmt(m.T.held)}`:''}${m.T.comp?` · Vé mời ${fmt(m.T.comp)}`:''} · Còn trống ${fmt(m.T.free)}`;
+function mapExportDialog(){
+  if (!S.isAdmin){ toast('Chỉ Quản lý mới được xuất file'); return; }
+  $('modalCard').innerHTML = `<h2>Xuất sơ đồ màu</h2><p class="small muted">Sơ đồ giống trên web: ghế đã bán tô tím, hàng ghế bị khóa tô hồng, khóa tay tô xám… Lấy đúng dữ liệu lúc bấm.</p>
+    <div style="margin:12px 0"><label style="display:block;margin-bottom:6px"><input type="radio" name="mxScope" value="cur" checked> Chỉ Chặng ${esc(V.leg)}</label>
+    <label style="display:block"><input type="radio" name="mxScope" value="all"> Cả 2 chặng (mỗi chặng 1 tab Excel / 1 ảnh)</label></div>
+    <p class="small muted" style="margin:0 0 10px"><b>Excel</b>: mỗi ghế là 1 ô đặt đúng vị trí như sơ đồ, rê chuột vào ô để xem mã ghế + tên khách; in được khổ ngang. <b>Ảnh PNG</b>: chụp nguyên sơ đồ, gửi nhanh qua Zalo / mail.</p>
+    <div class="actions"><button class="btn pri" id="mxXlsx">⬇ Tải Excel sơ đồ</button><button class="btn pri" id="mxPng">⬇ Tải ảnh PNG</button><button class="btn" id="mxNo">Đóng</button></div>`;
+  $('modal').classList.add('on');
+  $('mxNo').onclick = ()=> $('modal').classList.remove('on');
+  const run = async (fmt) => { const all = document.querySelector('input[name="mxScope"]:checked').value==='all';
+    ['mxXlsx','mxPng'].forEach(id=>$(id).disabled=true); toast('Đang tạo file…', 3000);
+    try { const legs = all ? ['hcm','hn'] : [LEG]; const maps = []; for (const lg of legs) maps.push(await withLeg(lg, legSnapshot));
+      if (fmt==='xlsx') await exportMapXlsx(maps); else for (const m of maps) await exportMapPng(m);
+      $('modal').classList.remove('on'); }
+    catch(e){ toast('Không xuất được: ' + (e.message||e), 6000); ['mxXlsx','mxPng'].forEach(id=>$(id).disabled=false); } };
+  $('mxXlsx').onclick = ()=>run('xlsx'); $('mxPng').onclick = ()=>run('png');
+}
+let _exceljsP = null;
+function loadExcelJS(){
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  return _exceljsP = _exceljsP || new Promise((ok, no) => { const sc = document.createElement('script'); sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js';
+    sc.onload = () => ok(window.ExcelJS); sc.onerror = () => { _exceljsP = null; no(new Error('không tải được thư viện Excel, kiểm tra mạng rồi thử lại')); }; document.head.appendChild(sc); });
+}
+const argb = h => 'FF' + h.replace('#','').toUpperCase();
+const lighten = (h, a) => { const n = parseInt(h.slice(1),16); const c = [n>>16, (n>>8)&255, n&255].map(v=>Math.round(v+(255-v)*a)); return '#' + c.map(v=>v.toString(16).padStart(2,'0')).join(''); };
+async function exportMapXlsx(maps){
+  const EJ = await loadExcelJS(); const wb = new EJ.Workbook(); wb.creator = 'BT Tour';
+  const fill = h => ({type:'pattern', pattern:'solid', fgColor:{argb:argb(h)}});
+  const OFF = 6;   // sơ đồ bắt đầu từ dòng 7
+  for (const m of maps){
+    const ws = wb.addWorksheet(`Sơ đồ ${m.leg}`, {views:[{showGridLines:false, zoomScale:80}],
+      pageSetup:{orientation:'landscape', paperSize:9, fitToPage:true, fitToWidth:1, fitToHeight:1, margins:{left:.2,right:.2,top:.3,bottom:.3,header:.1,footer:.1}}});
+    for (let c=1; c<=m.W+1; c++) ws.getColumn(c).width = 3.4;
+    for (let r=OFF+1; r<=OFF+m.H+1; r++) ws.getRow(r).height = 17;
+    const cell = (x, y) => ws.getCell(y+OFF+1, x+1);
+    ws.getCell(1,1).value = `SƠ ĐỒ GHẾ – CHẶNG ${m.leg} · ${m.venue}`; ws.getCell(1,1).font = {bold:true, size:16, color:{argb:'FF4B2A8F'}};
+    ws.getCell(2,1).value = `${mapSummary(m)}   ·   Xuất lúc ${new Date().toLocaleString('vi-VN')}`; ws.getCell(2,1).font = {size:11, color:{argb:'FF555555'}};
+    ws.getCell(3,1).value = 'Rê chuột vào ô ghế để xem mã ghế và tên khách.'; ws.getCell(3,1).font = {italic:true, size:9, color:{argb:'FF888888'}};
+    let lc = 1; for (const [f, t, label] of MAP_LEGEND()){ const c = ws.getCell(5, lc); c.fill = fill(f); c.border = {top:{style:'thin',color:{argb:'FFFFFFFF'}}};
+      const l = ws.getCell(5, lc+1); l.value = label; l.font = {size:10, bold:true}; lc += Math.max(6, Math.ceil(label.length/2.2)+2); }
+    const area = (x0, x1, y0, y1, color, label, fcol) => { for (let y=y0; y<=y1; y++) for (let x=x0; x<=x1; x++) cell(x,y).fill = fill(color);
+      if (label){ const c = cell(Math.floor((x0+x1)/2), Math.floor((y0+y1)/2)); c.value = label; c.font = {bold:true, size:14, color:{argb:argb(fcol)}}; c.alignment = {horizontal:'center', vertical:'middle'}; } };
+    const [F0, F1] = m.floor;
+    const ZC = {T3:['#0E6B63','THÁNG 3'], MH:['#B4471B','ĐI VỀ PHÍA MÙA HÈ']};
+    for (const z of m.zones) area(z.x0, z.x1, F0, F1, lighten(ZC[z.key][0], .84), ZC[z.key][1], ZC[z.key][0]);
+    area(m.stage.x0, m.stage.x1, F0, F1, '#d9d4cc', 'SÂN KHẤU', '#6b6875');
+    for (const f of m.foh) area(f.x0, f.x1, f.y0, f.y1, '#bdb6ab', 'FOH', '#4b4650');
+    const DC = {p:'#adb5bd', c:'#e3e7ec', s:'#a16207', w:'#7b97e0', u:'#facc15', d:'#22d3ee', x:'#fde2e2'};
+    for (const [x, y, t] of m.deco) cell(x, y).fill = t==='p' ? {type:'pattern', pattern:'lightUp', fgColor:{argb:'FF9AA1A9'}, bgColor:{argb:'FFE3E6EA'}} : fill(DC[t] || '#cccccc');
+    { const gs = m.seats.filter(s=>s.k==='g'); const top = new Map(); gs.forEach(s => { const f = top.get(s.row); if (!f || s.y < f.y) top.set(s.row, s); });
+      for (const [r, s] of top){ const c = cell(s.x, s.y-1); if (!c.value){ c.value = r.replace(/^GIO-/,''); c.font = {bold:true, size:10, color:{argb:'FF7A1C1C'}}; c.alignment = {horizontal:'center', vertical:'middle'}; } } }
+    [[m.labelY[0], m.wingTop], [m.labelY[1], m.wingBot]].forEach(([ly, txt]) => { const c = cell(3, Math.round(ly)); if (!c.value){ c.value = txt; c.font = {bold:true, size:12, color:{argb:'FF4B2A8F'}}; } });
+    const rowFirst = new Map(); m.seats.filter(s=>s.k!=='g').forEach(s => { const f = rowFirst.get(s.row); if (!f || s.x < f.x) rowFirst.set(s.row, s); });
+    for (const [r, s] of rowFirst){ const c = cell(0, s.y); if (!c.value){ c.value = r.replace(/^[A-Z0-9]+-/,''); c.font = {bold:true, size:10}; c.alignment = {horizontal:'center', vertical:'middle'}; } }
+    const wb_ = {style:'thin', color:{argb:'FFFFFFFF'}};
+    for (const s of m.seats){ const c = cell(s.x, s.y); const f = s.ns ? lighten(s.fill, .7) : s.fill;
+      c.value = s.n; c.fill = fill(f); c.font = {bold:true, size:9, color:{argb:argb(s.ns ? lighten(s.text, .5) : s.text)}};
+      c.alignment = {horizontal:'center', vertical:'middle'}; c.border = {top:wb_, left:wb_, bottom:wb_, right:wb_};
+      c.note = {texts:[{text:`${s.code} · ${s.label}${s.name ? '\n' + s.name : ''}`}]}; }
+  }
+  const buf = await wb.xlsx.writeBuffer();
+  await saveFile(`SoDoGhe_${maps.map(m=>m.leg).join('_')}_${nowStamp()}.xlsx`, new Uint8Array(buf));
+  toast('Đã xuất Excel sơ đồ', 4000);
+}
+async function exportMapPng(m){
+  const C = 20, G = 2, SC = 2, HEAD = 96, FOOT = 64; const W = m.W*C, H = m.H*C;
+  const cv = document.createElement('canvas'); cv.width = W*SC; cv.height = (H+HEAD+FOOT)*SC; const g = cv.getContext('2d'); g.scale(SC, SC);
+  const FONT = 'Arial, Helvetica, sans-serif'; g.fillStyle = '#fff'; g.fillRect(0, 0, W, H+HEAD+FOOT);
+  g.fillStyle = '#4B2A8F'; g.font = `700 26px ${FONT}`; g.textBaseline = 'alphabetic'; g.fillText(`SƠ ĐỒ GHẾ – CHẶNG ${m.leg} · ${m.venue}`, 16, 38);
+  g.fillStyle = '#444'; g.font = `15px ${FONT}`; g.fillText(`${mapSummary(m)}   ·   Xuất lúc ${new Date().toLocaleString('vi-VN')}`, 16, 66);
+  g.save(); g.translate(0, HEAD);
+  const rr = (x, y, w, h, r, f) => { g.beginPath(); g.moveTo(x+r, y); g.arcTo(x+w, y, x+w, y+h, r); g.arcTo(x+w, y+h, x, y+h, r); g.arcTo(x, y+h, x, y, r); g.arcTo(x, y, x+w, y, r); g.closePath(); g.fillStyle = f; g.fill(); };
+  const txt = (s, x, y, size, color, bold=true, align='center', rot=0) => { g.save(); g.translate(x, y); if (rot) g.rotate(rot); g.fillStyle = color; g.font = `${bold?700:400} ${size}px ${FONT}`; g.textAlign = align; g.textBaseline = 'middle'; g.fillText(s, 0, 0); g.restore(); };
+  const [F0, F1] = m.floor; const FH = F1-F0+1;
+  const ZC = {T3:['#0E6B63','THÁNG 3'], MH:['#B4471B','ĐI VỀ PHÍA MÙA HÈ']};
+  for (const z of m.zones){ g.globalAlpha = .16; rr(z.x0*C, F0*C, (z.x1-z.x0+1)*C, FH*C, 6, ZC[z.key][0]); g.globalAlpha = 1; txt(ZC[z.key][1], (z.x0+z.x1+1)/2*C, (F0+F1+1)/2*C, 16, ZC[z.key][0]); }
+  rr(m.stage.x0*C, F0*C, (m.stage.x1-m.stage.x0+1)*C, FH*C, 6, '#d9d4cc'); txt('SÂN KHẤU', (m.stage.x0+m.stage.x1+1)/2*C, (F0+F1+1)/2*C, 24, '#6b6875');
+  for (const f of m.foh){ rr(f.x0*C, f.y0*C, (f.x1-f.x0+1)*C, (f.y1-f.y0+1)*C, 4, '#bdb6ab'); txt('FOH', (f.x0+f.x1+1)/2*C, (f.y0+f.y1+1)/2*C, 13, '#4b4650', true, 'center', -Math.PI/2); }
+  const DC = {p:'#adb5bd', c:'#e3e7ec', s:'#a16207', w:'#7b97e0', u:'#facc15', d:'#22d3ee', x:'#fde2e2'};
+  const hp = document.createElement('canvas'); hp.width = hp.height = 6; { const h = hp.getContext('2d'); h.fillStyle = '#e3e6ea'; h.fillRect(0,0,6,6); h.strokeStyle = '#9aa1a9'; h.lineWidth = 1.4; h.beginPath(); h.moveTo(0,6); h.lineTo(6,0); h.moveTo(-1,1); h.lineTo(1,-1); h.moveTo(5,7); h.lineTo(7,5); h.stroke(); }
+  const HATCH = g.createPattern(hp, 'repeat');
+  for (const [x, y, t] of m.deco){ if (t==='p') { g.fillStyle = HATCH; g.fillRect(x*C+1, y*C+1, C-2, C-2); continue; } if (t==='w') { g.fillStyle = DC.w; g.fillRect(x*C, y*C+C*.3, C, C*.4); } else if (t==='s') { g.fillStyle = DC.s; g.fillRect(x*C+C*.3, y*C, C*.4, C); } else rr(x*C+1, y*C+1, C-2, C-2, 2, DC[t] || '#ccc'); }
+  txt(m.wingTop, 3*C, m.labelY[0]*C, 15, '#4B2A8F', true, 'left'); txt(m.wingBot, 3*C, m.labelY[1]*C, 15, '#4B2A8F', true, 'left');
+  const rowFirst = new Map(); m.seats.filter(s=>s.k!=='g').forEach(s => { const f = rowFirst.get(s.row); if (!f || s.x < f.x) rowFirst.set(s.row, s); });
+  const usedY = new Set(); for (const [r, s] of rowFirst){ const shared = usedY.has(s.y); usedY.add(s.y);
+    txt(r, shared ? (s.x-0.6)*C : C*0.5, s.y*C+C/2, shared?10:12, shared?'#b02525':'#1d1b22', true, shared?'right':'center'); }
+  { const gs = m.seats.filter(s=>s.k==='g'); const top = new Map(); gs.forEach(s => { const f = top.get(s.row); if (!f || s.y < f.y) top.set(s.row, s); });
+    for (const [r, s] of top){ rr(s.x*C+3, (s.y-1)*C+4, C-6, C-6, 3, '#fff'); txt(r.replace(/^GIO-/,''), s.x*C+C/2, (s.y-0.5)*C+1, 10, '#7A1C1C'); } }
+  for (const s of m.seats){ g.globalAlpha = s.ns ? .28 : 1; rr(s.x*C+G/2, s.y*C+G/2, C-G, C-G, 4, s.fill); txt(String(s.n), s.x*C+C/2, s.y*C+C/2+.5, 8.5, s.text); g.globalAlpha = 1; }
+  g.restore();
+  // chú thích
+  let lx = 16; const ly = HEAD + H + 32; g.font = `700 14px ${FONT}`;
+  for (const [f, t, label] of MAP_LEGEND()){ rr(lx, ly-9, 18, 18, 4, f); g.fillStyle = '#222'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(label, lx+24, ly); lx += 24 + g.measureText(label).width + 26; }
+  const blob = await new Promise(ok => cv.toBlob(ok, 'image/png'));
+  await saveFile(`SoDoGhe_${m.leg}_${nowStamp()}.png`, new Uint8Array(await blob.arrayBuffer()));
+  toast(`Đã xuất ảnh sơ đồ Chặng ${m.leg}`, 4000);
 }
 async function saveFile(filename, data){
   if (!S.dl){ toast('Trang này chưa được phép tải file xuống.'); return; }
@@ -2534,7 +2652,7 @@ async function boot(){
   $('ofTier').innerHTML = `<option value="">Mọi hạng vé</option>` + tiers().map(t=>`<option value="${esc(t.key)}">${esc(t.name)}</option>`).join('');
   document.querySelectorAll('#legSeg button').forEach(b => b.onclick = () => switchLeg(b.dataset.leg));
   showBrand();
-  $('gaBtn').onclick = gaDialog; $('exportBtn').onclick = exportXlsx; $('seatExpBtn').onclick = seatExportDialog;
+  $('gaBtn').onclick = gaDialog; $('exportBtn').onclick = exportXlsx; $('seatExpBtn').onclick = seatExportDialog; $('mapExpBtn').onclick = mapExportDialog;
   $('saveCfg').onclick = saveSettings; if ($('exportSa')) $('exportSa').onclick = exportToStandalone;
   $('modal').onclick = e => { if (e.target.id==='modal' && !$('modal').dataset.lock) $('modal').classList.remove('on'); };
   $('gsSync').onclick = () => gsSync(); $('mapSync').onclick = () => gsSync();
