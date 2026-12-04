@@ -278,7 +278,7 @@ window.SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxprS8AS0WNdJlo7sRR
 
   async function call(body) {
     if (!URL_) throw { code: 'unavailable', message: 'Chưa gắn link Apps Script (SCRIPT_URL) trong index.html' };
-    let r; const tries = body.op === 'gs' ? 4 : 1;   // Google hay từ chối tạm thời khi nhiều người cùng gọi → thử lại
+    let r; const tries = body.op === 'gs' ? (body.tool === 'update_values' ? 2 : 4) : 1;   // Google hay từ chối tạm thời khi nhiều người cùng gọi → thử lại
     for (let a = 0; ; a++) {
       try { r = await fetch(URL_, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(Object.assign({ dev: devId, tok }, body)), redirect: 'follow' }); break; }
       catch (e) { if (a + 1 >= tries) throw { code: 'unavailable', message: 'Không gọi được Apps Script (mất mạng hoặc Google đang bận) — đợi vài giây rồi bấm lại' };
@@ -2178,7 +2178,9 @@ async function writeSeatsBack(id, tabInfo, plan){
       values.push([v]);
     }
     if (changed){
-      await gsCall('update_values', {id, range:`${qTab(info.tab)}!${colLetter(info.seatCol)}${first}:${colLetter(info.seatCol)}${last}`, values}); wrote += changed;
+      // tab bị KHÓA (bảo vệ) trên Google Sheet → Google từ chối ghi; bỏ qua tab đó, ghi tiếp các tab khác
+      try { await gsCall('update_values', {id, range:`${qTab(info.tab)}!${colLetter(info.seatCol)}${first}:${colLetter(info.seatCol)}${last}`, values}); wrote += changed; }
+      catch(e){ (S._pushFail = S._pushFail || []).push({tab:info.tab, n:changed}); continue; }
     }
     {
       for (const [code, v] of written){ const o = S.orders.get(code); if (o && o.sheetCell!==v){ try { await withRetry(()=>S.db.collection(P.orders).doc(code).update({sheetCell:v})); S.orders.set(code, {...o, sheetCell:v}); } catch(e){} } }
@@ -2202,11 +2204,17 @@ async function gsPush(){
     const plan = rows.map(r => { const x = {...r, errs:[]}; if (seen.has(r.code)) x.dup = true; else seen.add(r.code);
       const o = S.orders.get(r.code); if (!o || o.status==='cancelled') x.errs.push('skip'); return x; });
     gsStatus('Đang ghi Số ghế lên Google Sheet…');
+    S._pushFail = [];
     const {wrote} = await writeSeatsBack(id, tabInfo, plan);
+    const fail = S._pushFail || [];
     bar.style.width='100%';
     const hist = [{at:Date.now(), by:S.me||'', byName:S.myName||'', push:true, wrote}, ...((S.sheetMeta && S.sheetMeta.history) || [])].slice(0,50);
     await withRetry(()=>S.db.doc(META).set({...(S.sheetMeta||{}), url, history:hist}));
     if (wrote) await log('sheet', `Cập nhật lên Google Sheet: ghi ${wrote} ô Số ghế theo web`);
+    if (fail.length){
+      const msg = `Không ghi được ${fail.reduce((a,f)=>a+f.n,0)} ô vì tab đang bị KHÓA (bảo vệ) trên Google Sheet: ${fail.map(f=>'"'+f.tab+'" ('+f.n+' ô)').join(', ')}. Nhờ chủ sheet mở khóa tab đó (hoặc thêm tài khoản của bạn vào danh sách được sửa) rồi bấm Cập nhật lại.`;
+      gsStatus(esc(msg), 'err'); toast((wrote ? `Đã ghi ${wrote} ô. ` : '') + msg, 15000); await log('sheet', msg);
+    } else
     toast(wrote ? `Đã cập nhật ${wrote} ô "Số ghế" lên Google Sheet theo web` : 'Google Sheet đã khớp với web — không cần ghi gì', 5000);
   } catch(e){ gsStatus(esc(gsErr(e)), 'err'); toast(gsErr(e), 6000); }
   finally { S._syncing = false; setSyncBusy(false); setTimeout(()=>{ prog.style.display='none'; bar.style.width='0'; gsStatus(''); }, 900); }
