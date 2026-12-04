@@ -278,9 +278,12 @@ window.SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxprS8AS0WNdJlo7sRR
 
   async function call(body) {
     if (!URL_) throw { code: 'unavailable', message: 'Chưa gắn link Apps Script (SCRIPT_URL) trong index.html' };
-    let r;
-    try { r = await fetch(URL_, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(Object.assign({ dev: devId, tok }, body)), redirect: 'follow' }); }
-    catch (e) { throw { code: 'unavailable', message: 'Mất mạng hoặc không gọi được Apps Script' }; }
+    let r; const tries = body.op === 'gs' ? 4 : 1;   // Google hay từ chối tạm thời khi nhiều người cùng gọi → thử lại
+    for (let a = 0; ; a++) {
+      try { r = await fetch(URL_, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(Object.assign({ dev: devId, tok }, body)), redirect: 'follow' }); break; }
+      catch (e) { if (a + 1 >= tries) throw { code: 'unavailable', message: 'Không gọi được Apps Script (mất mạng hoặc Google đang bận) — đợi vài giây rồi bấm lại' };
+        await new Promise(ok => setTimeout(ok, 1500 * Math.pow(2, a))); }
+    }
     let j; try { j = await r.json(); } catch (e) { throw { code: 'unavailable', message: 'Apps Script trả về dữ liệu lạ (kiểm tra quyền truy cập: "Bất kỳ ai")' }; }
     if (j && j.error) { if (j.error.code === 'forbidden' && body.op !== 'me' && gateDone) { location.reload(); } throw j.error; }
     return j;
